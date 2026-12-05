@@ -22,7 +22,7 @@ export default {
         "Cron job linkSocialPosts started at:",
         new Date().toISOString(),
       );
-      await linkSocialPostsToArticles(db);
+      await linkSocialPostsToArticles(db, env);
     }
 
     if (controller.cron === cronTriggers.fetchMossData) {

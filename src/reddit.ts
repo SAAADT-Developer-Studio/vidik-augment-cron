@@ -9,22 +9,33 @@ const SUBREDDITS = [
   "slovenija",
 ];
 
-// Reddit blocks unauthenticated .json requests, but the Atom feeds are still public.
-// Anonymous feeds allow roughly one request per minute, so all subreddits are fetched
-// as a single multireddit feed (/r/a+b+c), where each entry is labelled with its subreddit.
-const FEED_URL = `https://www.reddit.com/r/${SUBREDDITS.join("+")}/new/.rss?limit=100`;
+// Reddit's anonymous .json and .rss endpoints are blocked for automated clients, so the
+// posts are read through the official OAuth API with an app-only (client credentials) token.
+// All subreddits are fetched in one request as a multireddit (/r/a+b+c).
+const TOKEN_URL = "https://www.reddit.com/api/v1/access_token";
+const LISTING_URL = `https://oauth.reddit.com/r/${SUBREDDITS.join("+")}/new?limit=100&raw_json=1`;
 
+// Reddit asks API clients for a unique, descriptive User-Agent: <platform>:<app id>:<version>
 const USER_AGENT =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+  "cloudflare-workers:vidik-augment-cron:v1.0 (+https://vidik.si)";
 
-interface RedditFeedEntry {
+export interface RedditCredentials {
+  REDDIT_CLIENT_ID: string;
+  REDDIT_CLIENT_SECRET: string;
+}
+
+interface RedditPostData {
   title: string;
   subreddit: string;
-  permalink: string;
-  url: string; // where the post points to (the permalink for text posts)
-  bodyHtml: string;
-  publishedAt: Date;
-  author?: string;
+  permalink: string; // relative, e.g. /r/slovenia/comments/abc/title/
+  url: string; // where the post points to (the permalink for self posts)
+  selftext_html: string | null;
+  created_utc: number;
+  author: string;
+}
+
+interface RedditListing {
+  data: { children: { kind: string; data: RedditPostData }[] };
 }
 
 const NAMED_ENTITIES: Record<string, string> = {
@@ -36,7 +47,7 @@ const NAMED_ENTITIES: Record<string, string> = {
 };
 
 /**
- * Decodes XML/HTML entities (&amp;, &quot;, &#39;, &#x27;, ...)
+ * Decodes HTML entities (&amp;, &quot;, &#39;, &#x27;, ...)
  */
 function decodeEntities(text: string): string {
   return text.replace(
@@ -50,43 +61,6 @@ function decodeEntities(text: string): string {
       return NAMED_ENTITIES[lower];
     },
   );
-}
-
-function getTag(xml: string, tag: string): string | undefined {
-  return xml.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`))?.[1];
-}
-
-/**
- * Parses the entries of a subreddit's Atom feed
- */
-function parseFeed(xml: string): RedditFeedEntry[] {
-  const entries = xml.split("<entry>").slice(1);
-
-  return entries.map((entry) => {
-    const permalink = entry.match(/<link href="([^"]+)"/)?.[1] ?? "";
-    // The content is escaped HTML with a "[link]" anchor pointing to the post's target
-    const contentHtml = decodeEntities(getTag(entry, "content") ?? "");
-    const url =
-      contentHtml.match(/<a href="([^"]+)">\[link\]<\/a>/)?.[1] ?? permalink;
-    const bodyHtml =
-      contentHtml.match(/<!-- SC_OFF -->([\s\S]*?)<!-- SC_ON -->/)?.[1] ?? "";
-    const author = getTag(getTag(entry, "author") ?? "", "name")?.replace(
-      /^\/u\//,
-      "",
-    );
-
-    return {
-      title: decodeEntities(getTag(entry, "title") ?? ""),
-      subreddit: (
-        entry.match(/<category term="([^"]+)"/)?.[1] ?? ""
-      ).toLowerCase(),
-      permalink: decodeEntities(permalink),
-      url: decodeEntities(url),
-      bodyHtml,
-      publishedAt: new Date(getTag(entry, "published") ?? 0),
-      author,
-    };
-  });
 }
 
 /**
@@ -117,11 +91,12 @@ function extractUrlsFromHtml(html: string): string[] {
 /**
  * Extracts links from a Reddit post from multiple sources
  */
-function extractLinksFromPost(post: RedditFeedEntry): Post {
+function extractLinksFromPost(post: RedditPostData): Post {
+  const postedAt = new Date(post.created_utc * 1000);
   const platformMetadata: PlatformMetadata = {
     title: post.title,
-    subreddit: post.subreddit,
-    postedDate: post.publishedAt,
+    subreddit: post.subreddit.toLowerCase(),
+    postedDate: postedAt,
     author: post.author,
   };
 
@@ -131,7 +106,7 @@ function extractLinksFromPost(post: RedditFeedEntry): Post {
   urls.push(...extractUrlsFromText(post.title));
 
   // Extract from description/selftext
-  urls.push(...extractUrlsFromHtml(post.bodyHtml));
+  urls.push(...extractUrlsFromHtml(post.selftext_html ?? ""));
 
   // Extract the post URL if it's not a Reddit self-post and not already captured
   if (post.url && !post.url.includes("reddit.com")) {
@@ -153,27 +128,70 @@ function extractLinksFromPost(post: RedditFeedEntry): Post {
   );
 
   return {
-    url: post.permalink,
+    url: `https://www.reddit.com${post.permalink}`,
     platform: "reddit" as const,
-    postedAt: post.publishedAt,
+    postedAt,
     platformMetadata,
     links: normalizedLinks,
   };
 }
 
-export async function linkRedditPosts(): Promise<Post[]> {
-  const response = await fetch(FEED_URL, {
-    headers: { "User-Agent": USER_AGENT },
+/**
+ * Gets an app-only OAuth token (valid for 24h; one is requested per cron run)
+ */
+async function getAccessToken(credentials: RedditCredentials): Promise<string> {
+  const response = await fetch(TOKEN_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Basic ${btoa(`${credentials.REDDIT_CLIENT_ID}:${credentials.REDDIT_CLIENT_SECRET}`)}`,
+      "Content-Type": "application/x-www-form-urlencoded",
+      "User-Agent": USER_AGENT,
+    },
+    body: "grant_type=client_credentials",
   });
 
   if (!response.ok) {
+    throw new Error(
+      `Failed to get Reddit access token: ${response.status} ${response.statusText} ${await response.text()}`,
+    );
+  }
+
+  const { access_token } = (await response.json()) as { access_token?: string };
+  if (!access_token)
+    throw new Error("Reddit token response had no access_token");
+  return access_token;
+}
+
+export async function linkRedditPosts(
+  credentials: RedditCredentials,
+): Promise<Post[]> {
+  if (!credentials.REDDIT_CLIENT_ID || !credentials.REDDIT_CLIENT_SECRET) {
     console.error(
-      `Failed to fetch Reddit feed: ${response.status} ${response.statusText}`,
+      "❌ REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET are not set, skipping Reddit",
     );
     return [];
   }
 
-  const allPosts = parseFeed(await response.text()).map(extractLinksFromPost);
+  let listing: RedditListing;
+  try {
+    const token = await getAccessToken(credentials);
+    const response = await fetch(LISTING_URL, {
+      headers: { Authorization: `Bearer ${token}`, "User-Agent": USER_AGENT },
+    });
+    if (!response.ok) {
+      throw new Error(
+        `Failed to fetch Reddit posts: ${response.status} ${response.statusText}`,
+      );
+    }
+    listing = await response.json();
+  } catch (error) {
+    console.error(`❌ ${error instanceof Error ? error.message : error}`);
+    return [];
+  }
+
+  const allPosts = listing.data.children
+    .filter((child) => child.kind === "t3")
+    .map((child) => extractLinksFromPost(child.data));
 
   const redditPosts = Array.from(
     new Map(allPosts.map((post) => [post.url, post])).values(),

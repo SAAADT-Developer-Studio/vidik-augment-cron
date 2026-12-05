@@ -1,6 +1,9 @@
 import { getDb } from "./drizzle/connect";
 import { articleSocialPost, socialPost } from "./drizzle/schema";
-import { linkRedditPosts as getRedditPosts } from "./reddit";
+import {
+  linkRedditPosts as getRedditPosts,
+  type RedditCredentials,
+} from "./reddit";
 import { type DB } from "./index";
 
 export type Platform = "reddit" | "twitter"; // or other things
@@ -20,9 +23,12 @@ export type Post = {
   links: string[];
 };
 
-export async function linkSocialPostsToArticles(db: DB) {
+export async function linkSocialPostsToArticles(
+  db: DB,
+  redditCredentials: RedditCredentials,
+) {
   const posts: Post[] = [];
-  posts.push(...(await getRedditPosts()));
+  posts.push(...(await getRedditPosts(redditCredentials)));
 
   const allLinks = posts.flatMap((post) => post.links);
   console.log(`🔗 Extracted ${allLinks.length} total links from posts`);
