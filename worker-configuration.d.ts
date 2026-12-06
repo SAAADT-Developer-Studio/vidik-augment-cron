@@ -7,6 +7,8 @@ declare namespace Cloudflare {
 	}
 	interface Env {
 		HYPERDRIVE: Hyperdrive;
+		REDDIT_CLIENT_ID?: string;
+		REDDIT_CLIENT_SECRET?: string;
 	}
 }
 interface Env extends Cloudflare.Env {}

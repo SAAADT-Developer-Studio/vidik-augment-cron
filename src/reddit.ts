@@ -9,22 +9,39 @@ const SUBREDDITS = [
   "slovenija",
 ];
 
-// Reddit blocks unauthenticated .json requests, but the Atom feeds are still public.
-// Anonymous feeds allow roughly one request per minute, so all subreddits are fetched
-// as a single multireddit feed (/r/a+b+c), where each entry is labelled with its subreddit.
-const FEED_URL = `https://www.reddit.com/r/${SUBREDDITS.join("+")}/new/.rss?limit=100`;
+// Reddit's anonymous .json and .rss endpoints are blocked for automated clients.
+// Posts are read from the official OAuth API when REDDIT_CLIENT_ID/REDDIT_CLIENT_SECRET are set,
+// and otherwise from Arctic Shift (https://github.com/ArthurHeitmann/arctic_shift), a public
+// archive that ingests new Reddit posts within seconds and serves them in Reddit's own format.
+const TOKEN_URL = "https://www.reddit.com/api/v1/access_token";
+const REDDIT_LISTING_URL = `https://oauth.reddit.com/r/${SUBREDDITS.join("+")}/new?limit=100&raw_json=1`;
+// Arctic Shift has no multireddits, so each subreddit is fetched separately, one at a time
+const ARCTIC_SHIFT_URL = (subreddit: string) =>
+  `https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=${subreddit}&sort=desc&limit=100`;
+const ARCTIC_SHIFT_DELAY_MS = 1000;
 
+// Reddit asks API clients for a unique, descriptive User-Agent: <platform>:<app id>:<version>
 const USER_AGENT =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+  "cloudflare-workers:vidik-augment-cron:v1.0 (+https://vidik.si)";
 
-interface RedditFeedEntry {
+export interface RedditCredentials {
+  REDDIT_CLIENT_ID?: string;
+  REDDIT_CLIENT_SECRET?: string;
+}
+
+// The fields used from a post, shared by Reddit's API and Arctic Shift
+interface RedditPostData {
   title: string;
   subreddit: string;
-  permalink: string;
-  url: string; // where the post points to (the permalink for text posts)
-  bodyHtml: string;
-  publishedAt: Date;
-  author?: string;
+  permalink: string; // relative, e.g. /r/slovenia/comments/abc/title/
+  url: string; // where the post points to (the permalink for self posts)
+  selftext: string; // markdown body
+  created_utc: number;
+  author: string;
+}
+
+interface RedditListing {
+  data: { children: { kind: string; data: RedditPostData }[] };
 }
 
 const NAMED_ENTITIES: Record<string, string> = {
@@ -36,7 +53,7 @@ const NAMED_ENTITIES: Record<string, string> = {
 };
 
 /**
- * Decodes XML/HTML entities (&amp;, &quot;, &#39;, &#x27;, ...)
+ * Decodes HTML entities (&amp;, &quot;, &#39;, &#x27;, ...)
  */
 function decodeEntities(text: string): string {
   return text.replace(
@@ -50,43 +67,6 @@ function decodeEntities(text: string): string {
       return NAMED_ENTITIES[lower];
     },
   );
-}
-
-function getTag(xml: string, tag: string): string | undefined {
-  return xml.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`))?.[1];
-}
-
-/**
- * Parses the entries of a subreddit's Atom feed
- */
-function parseFeed(xml: string): RedditFeedEntry[] {
-  const entries = xml.split("<entry>").slice(1);
-
-  return entries.map((entry) => {
-    const permalink = entry.match(/<link href="([^"]+)"/)?.[1] ?? "";
-    // The content is escaped HTML with a "[link]" anchor pointing to the post's target
-    const contentHtml = decodeEntities(getTag(entry, "content") ?? "");
-    const url =
-      contentHtml.match(/<a href="([^"]+)">\[link\]<\/a>/)?.[1] ?? permalink;
-    const bodyHtml =
-      contentHtml.match(/<!-- SC_OFF -->([\s\S]*?)<!-- SC_ON -->/)?.[1] ?? "";
-    const author = getTag(getTag(entry, "author") ?? "", "name")?.replace(
-      /^\/u\//,
-      "",
-    );
-
-    return {
-      title: decodeEntities(getTag(entry, "title") ?? ""),
-      subreddit: (
-        entry.match(/<category term="([^"]+)"/)?.[1] ?? ""
-      ).toLowerCase(),
-      permalink: decodeEntities(permalink),
-      url: decodeEntities(url),
-      bodyHtml,
-      publishedAt: new Date(getTag(entry, "published") ?? 0),
-      author,
-    };
-  });
 }
 
 /**
@@ -104,24 +84,24 @@ function extractUrlsFromText(text: string): string[] {
 }
 
 /**
- * Extracts links from the body HTML of a post: anchor hrefs and any plain-text URLs
+ * Extracts links from the markdown body of a post: [text](url) targets and any plain-text URLs
  */
-function extractUrlsFromHtml(html: string): string[] {
-  const hrefs = [...html.matchAll(/<a href="([^"]+)"/g)].map((m) =>
-    decodeEntities(m[1]),
-  );
-  const text = decodeEntities(html.replace(/<[^>]+>/g, " "));
-  return [...hrefs, ...extractUrlsFromText(text)];
+function extractUrlsFromMarkdown(markdown: string): string[] {
+  const text = decodeEntities(markdown);
+  const linkPattern = /\]\((https?:\/\/[^)\s]+)\)/g;
+  const targets = [...text.matchAll(linkPattern)].map((m) => m[1]);
+  return [...targets, ...extractUrlsFromText(text.replace(linkPattern, "] "))];
 }
 
 /**
  * Extracts links from a Reddit post from multiple sources
  */
-function extractLinksFromPost(post: RedditFeedEntry): Post {
+function extractLinksFromPost(post: RedditPostData): Post {
+  const postedAt = new Date(post.created_utc * 1000);
   const platformMetadata: PlatformMetadata = {
     title: post.title,
-    subreddit: post.subreddit,
-    postedDate: post.publishedAt,
+    subreddit: post.subreddit.toLowerCase(),
+    postedDate: postedAt,
     author: post.author,
   };
 
@@ -131,7 +111,7 @@ function extractLinksFromPost(post: RedditFeedEntry): Post {
   urls.push(...extractUrlsFromText(post.title));
 
   // Extract from description/selftext
-  urls.push(...extractUrlsFromHtml(post.bodyHtml));
+  urls.push(...extractUrlsFromMarkdown(post.selftext ?? ""));
 
   // Extract the post URL if it's not a Reddit self-post and not already captured
   if (post.url && !post.url.includes("reddit.com")) {
@@ -153,27 +133,120 @@ function extractLinksFromPost(post: RedditFeedEntry): Post {
   );
 
   return {
-    url: post.permalink,
+    url: `https://www.reddit.com${post.permalink}`,
     platform: "reddit" as const,
-    postedAt: post.publishedAt,
+    postedAt,
     platformMetadata,
     links: normalizedLinks,
   };
 }
 
-export async function linkRedditPosts(): Promise<Post[]> {
-  const response = await fetch(FEED_URL, {
-    headers: { "User-Agent": USER_AGENT },
+/**
+ * Gets an app-only OAuth token (valid for 24h; one is requested per cron run)
+ */
+async function getAccessToken(clientId: string, clientSecret: string) {
+  const response = await fetch(TOKEN_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Basic ${btoa(`${clientId}:${clientSecret}`)}`,
+      "Content-Type": "application/x-www-form-urlencoded",
+      "User-Agent": USER_AGENT,
+    },
+    body: "grant_type=client_credentials",
   });
 
   if (!response.ok) {
-    console.error(
-      `Failed to fetch Reddit feed: ${response.status} ${response.statusText}`,
+    throw new Error(
+      `Failed to get Reddit access token: ${response.status} ${response.statusText} ${await response.text()}`,
     );
-    return [];
   }
 
-  const allPosts = parseFeed(await response.text()).map(extractLinksFromPost);
+  const { access_token } = (await response.json()) as {
+    access_token?: string;
+  };
+  if (!access_token)
+    throw new Error("Reddit token response had no access_token");
+  return access_token;
+}
+
+async function fetchFromRedditApi(
+  clientId: string,
+  clientSecret: string,
+): Promise<RedditPostData[]> {
+  const token = await getAccessToken(clientId, clientSecret);
+  const response = await fetch(REDDIT_LISTING_URL, {
+    headers: { Authorization: `Bearer ${token}`, "User-Agent": USER_AGENT },
+  });
+  if (!response.ok) {
+    throw new Error(
+      `Failed to fetch Reddit posts: ${response.status} ${response.statusText}`,
+    );
+  }
+  const listing: RedditListing = await response.json();
+  return listing.data.children
+    .filter((child) => child.kind === "t3")
+    .map((child) => child.data);
+}
+
+async function fetchFromArcticShift(): Promise<RedditPostData[]> {
+  const posts: RedditPostData[] = [];
+  for (const [i, subreddit] of SUBREDDITS.entries()) {
+    if (i > 0)
+      await new Promise((resolve) =>
+        setTimeout(resolve, ARCTIC_SHIFT_DELAY_MS),
+      );
+    try {
+      const response = await fetch(ARCTIC_SHIFT_URL(subreddit), {
+        headers: { "User-Agent": USER_AGENT },
+      });
+      const body = (await response.json()) as {
+        data: RedditPostData[] | null;
+        error?: string;
+      };
+      if (!response.ok || !body.data) {
+        throw new Error(`${response.status} ${body.error ?? ""}`);
+      }
+      posts.push(...body.data);
+    } catch (error) {
+      // A failing subreddit shouldn't drop the others
+      console.error(
+        `❌ Failed to fetch r/${subreddit} from Arctic Shift: ${error instanceof Error ? error.message : error}`,
+      );
+    }
+  }
+  return posts;
+}
+
+async function fetchRedditPosts(
+  credentials: RedditCredentials,
+): Promise<RedditPostData[]> {
+  const { REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET } = credentials;
+  if (REDDIT_CLIENT_ID && REDDIT_CLIENT_SECRET) {
+    try {
+      const posts = await fetchFromRedditApi(
+        REDDIT_CLIENT_ID,
+        REDDIT_CLIENT_SECRET,
+      );
+      console.log(`Fetched ${posts.length} posts from the Reddit API`);
+      return posts;
+    } catch (error) {
+      console.error(
+        `❌ ${error instanceof Error ? error.message : error}; falling back to Arctic Shift`,
+      );
+    }
+  }
+
+  const posts = await fetchFromArcticShift();
+  console.log(`Fetched ${posts.length} posts from Arctic Shift`);
+  return posts;
+}
+
+export async function linkRedditPosts(
+  credentials: RedditCredentials,
+): Promise<Post[]> {
+  const allPosts = (await fetchRedditPosts(credentials)).map(
+    extractLinksFromPost,
+  );
 
   const redditPosts = Array.from(
     new Map(allPosts.map((post) => [post.url, post])).values(),
